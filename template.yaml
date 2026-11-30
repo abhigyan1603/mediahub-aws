@@ -1,0 +1,727 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  MediaHub - scalable media upload and processing platform.
+  VPC + ALB + Auto Scaling EC2 (with EBS) + S3 + SNS + SQS + Lambda + DynamoDB + ElastiCache + IAM.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email that receives S3 upload notifications (you must confirm the subscription)
+  InstanceType:
+    Type: String
+    Default: t3.micro
+  EnableCache:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the ElastiCache Redis node (set false if your account cannot create it)
+  CpuTarget:
+    Type: Number
+    Default: 40
+    Description: Target average CPU % for Auto Scaling
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Conditions:
+  UseCache: !Equals [!Ref EnableCache, "true"]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+
+Resources:
+  # ------------------------------------------------------------------ VPC (Lab 5)
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: MediaHub-VPC }]
+  Igw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: MediaHub-IGW }]
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw }
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: MediaHub-Public-A }]
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: MediaHub-Public-B }]
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.11.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{ Key: Name, Value: MediaHub-Private-A }]
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.12.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{ Key: Name, Value: MediaHub-Private-B }]
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: MediaHub-Public-RT }]
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: { RouteTableId: !Ref PublicRouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw }
+  PublicAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRouteTable }
+  PublicAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRouteTable }
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: MediaHub-Private-RT }]
+  PrivateAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetA, RouteTableId: !Ref PrivateRouteTable }
+  PrivateAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetB, RouteTableId: !Ref PrivateRouteTable }
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Load balancer - HTTP from the internet
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0 }
+      Tags: [{ Key: Name, Value: MediaHub-ALB-SG }]
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Web servers - HTTP only from the load balancer
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref AlbSecurityGroup }
+      Tags: [{ Key: Name, Value: MediaHub-Web-SG }]
+  CacheSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Redis - only from the web servers
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 6379, ToPort: 6379, SourceSecurityGroupId: !Ref WebSecurityGroup }
+      Tags: [{ Key: Name, Value: MediaHub-Cache-SG }]
+
+  # ------------------------------------------------------------------ S3 (Lab 2)
+  UploadsBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: UploadsTopicPolicy
+    Properties:
+      BucketName: !Sub "mediahub-uploads-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [PUT, GET, HEAD]
+            AllowedOrigins: ["*"]
+            AllowedHeaders: ["*"]
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 7 }
+          - Id: expire-uploads-after-30-days
+            Status: Enabled
+            Prefix: uploads/
+            ExpirationInDays: 30
+      NotificationConfiguration:
+        TopicConfigurations:
+          - Event: "s3:ObjectCreated:*"
+            Topic: !Ref UploadsTopic
+            Filter:
+              S3Key:
+                Rules: [{ Name: prefix, Value: uploads/ }]
+  UploadsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref UploadsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt UploadsBucket.Arn
+              - !Sub "${UploadsBucket.Arn}/*"
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+  ProcessedBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "mediahub-processed-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ------------------------------------------------------------------ DynamoDB (Lab 6)
+  MediaTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: MediaHubTable
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: media_id, AttributeType: S }
+        - { AttributeName: status, AttributeType: S }
+        - { AttributeName: uploaded_at, AttributeType: S }
+      KeySchema:
+        - { AttributeName: media_id, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: status-index
+          KeySchema:
+            - { AttributeName: status, KeyType: HASH }
+            - { AttributeName: uploaded_at, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+
+  # ------------------------------------------------------------------ SNS + SQS (Lab 4)
+  UploadsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: MediaHubUploads
+  UploadsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref UploadsTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: s3.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref UploadsTopic
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              ArnLike: { "aws:SourceArn": !Sub "arn:aws:s3:::mediahub-uploads-${AWS::AccountId}-${AWS::Region}" }
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref UploadsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+  QueueSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref UploadsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt ProcessingQueue.Arn
+      RawMessageDelivery: true
+  ProcessingDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: MediaHubProcessingDLQ
+      MessageRetentionPeriod: 1209600
+  ProcessingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: MediaHubProcessingQueue
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ProcessingDLQ.Arn
+        maxReceiveCount: 3
+  ProcessingQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref ProcessingQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: sns.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt ProcessingQueue.Arn
+            Condition:
+              ArnEquals: { "aws:SourceArn": !Ref UploadsTopic }
+
+  # ------------------------------------------------------------------ Lambda (Lab 3)
+  ProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: MediaHubProcessor
+      CodeUri: src/processor/
+      Handler: app.handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref MediaTable
+          PROCESSED_BUCKET: !Ref ProcessedBucket
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: [s3:GetObject, s3:GetObjectVersion]
+              Resource: !Sub "${UploadsBucket.Arn}/uploads/*"
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub "${ProcessedBucket.Arn}/processed/*"
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt MediaTable.Arn
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ProcessingQueue.Arn
+            BatchSize: 1
+
+  # ------------------------------------------------------------------ IAM (Lab 5)
+  WebInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: "sts:AssumeRole" }
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: MediaHubWebAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub "${UploadsBucket.Arn}/uploads/*"
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:Scan, dynamodb:Query]
+                Resource:
+                  - !GetAtt MediaTable.Arn
+                  - !Sub "${MediaTable.Arn}/index/status-index"
+  WebInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref WebInstanceRole]
+  ReadOnlyAuditorsGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: MediaHubReadOnlyAuditors
+      Policies:
+        - PolicyName: ReadOnlyMediaHub
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:GetObject]
+                Resource:
+                  - !GetAtt ProcessedBucket.Arn
+                  - !Sub "${ProcessedBucket.Arn}/*"
+              - Effect: Allow
+                Action: [dynamodb:Scan, dynamodb:Query, dynamodb:GetItem]
+                Resource: !GetAtt MediaTable.Arn
+
+  # ------------------------------------------------------------------ ElastiCache (Lab 7)
+  CacheSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Condition: UseCache
+    Properties:
+      Description: MediaHub private subnets
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+  Redis:
+    Type: AWS::ElastiCache::CacheCluster
+    Condition: UseCache
+    Properties:
+      Engine: redis
+      CacheNodeType: cache.t3.micro
+      NumCacheNodes: 1
+      CacheSubnetGroupName: !Ref CacheSubnetGroup
+      VpcSecurityGroupIds: [!GetAtt CacheSecurityGroup.GroupId]
+
+  # ------------------------------------------------------------------ EC2 + EBS + ALB + Auto Scaling (Labs 1, 3, 8)
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: MediaHubWeb
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: { Arn: !GetAtt WebInstanceProfile.Arn }
+        MetadataOptions: { HttpTokens: required, HttpPutResponseHopLimit: 2 }
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true
+            Groups: [!Ref WebSecurityGroup]
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvdb
+            Ebs: { VolumeSize: 10, VolumeType: gp3, DeleteOnTermination: true, Encrypted: true }
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{ Key: Name, Value: MediaHub-Web }]
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              exec > /var/log/mediahub-bootstrap.log 2>&1
+              set -x
+              # --- extra EBS volume for scratch files and logs
+              DEV=$(lsblk -dn -o NAME,SIZE | awk '$2=="10G"{print "/dev/"$1}' | tail -n1)
+              if [ -n "$DEV" ] && ! blkid "$DEV"; then mkfs -t xfs "$DEV"; fi
+              mkdir -p /data
+              if [ -n "$DEV" ]; then
+                mount "$DEV" /data
+                echo "UUID=$(blkid -s UUID -o value $DEV) /data xfs defaults,nofail 0 2" >> /etc/fstab
+              fi
+              mkdir -p /data/logs /opt/mediahub
+              # --- dependencies
+              dnf install -y python3-pip
+              pip3 install boto3 redis
+              # --- configuration
+              cat > /etc/mediahub.env <<ENVEOF
+              AWS_REGION=${AWS::Region}
+              UPLOAD_BUCKET=${UploadsBucket}
+              TABLE_NAME=${MediaTable}
+              REDIS_HOST=${RedisHost}
+              CACHE_TTL=30
+              ENVEOF
+              # --- application code
+              cat > /opt/mediahub/app.py <<'PYEOF'
+              """MediaHub web server (runs on every EC2 instance behind the load balancer)."""
+              import json
+              import os
+              import re
+              import subprocess
+              import sys
+              import time
+              import urllib.request
+              import uuid
+              from datetime import datetime, timezone
+              from decimal import Decimal
+              from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+              from urllib.parse import parse_qs, urlparse
+
+              import boto3
+              from boto3.dynamodb.conditions import Key
+              from botocore.config import Config
+
+              REGION = os.environ["AWS_REGION"]
+              BUCKET = os.environ["UPLOAD_BUCKET"]
+              TABLE = boto3.resource("dynamodb", region_name=REGION).Table(os.environ["TABLE_NAME"])
+              S3 = boto3.client("s3", region_name=REGION, config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
+              REDIS_HOST = os.environ.get("REDIS_HOST", "")
+              CACHE_TTL = int(os.environ.get("CACHE_TTL", "30"))
+              _redis = None
+
+
+              def redis_client():
+                  global _redis
+                  if not REDIS_HOST:
+                      return None
+                  if _redis is None:
+                      try:
+                          import redis
+                          _redis = redis.Redis(host=REDIS_HOST, port=6379, socket_connect_timeout=1, socket_timeout=1)
+                      except Exception:
+                          return None
+                  return _redis
+
+
+              def imds(path):
+                  try:
+                      tok = urllib.request.urlopen(urllib.request.Request(
+                          "http://169.254.169.254/latest/api/token", method="PUT",
+                          headers={"X-aws-ec2-metadata-token-ttl-seconds": "300"}), timeout=1).read().decode()
+                      return urllib.request.urlopen(urllib.request.Request(
+                          "http://169.254.169.254/latest/meta-data/" + path, headers={"X-aws-ec2-metadata-token": tok}), timeout=1).read().decode()
+                  except Exception:
+                      return "local"
+
+
+              INSTANCE = imds("instance-id")
+              ZONE = imds("placement/availability-zone")
+
+
+              def clean(o):
+                  if isinstance(o, Decimal):
+                      return int(o) if o == o.to_integral_value() else float(o)
+                  if isinstance(o, dict):
+                      return {k: clean(v) for k, v in o.items()}
+                  if isinstance(o, list):
+                      return [clean(v) for v in o]
+                  return o
+
+
+              def list_media(status=""):
+                  """Cache-aside read: Redis first, DynamoDB on a miss."""
+                  t0, ck, r = time.time(), "media:list:" + status, redis_client()
+                  if r is not None:
+                      try:
+                          hit = r.get(ck)
+                          if hit:
+                              return {"items": json.loads(hit), "source": "ElastiCache (Redis)", "ms": round((time.time() - t0) * 1000, 1)}
+                      except Exception:
+                          pass
+                  if status:
+                      items = TABLE.query(IndexName="status-index", KeyConditionExpression=Key("status").eq(status), ScanIndexForward=False, Limit=100)["Items"]
+                  else:
+                      items = sorted(TABLE.scan(Limit=200)["Items"], key=lambda i: i.get("uploaded_at", ""), reverse=True)[:100]
+                  items = clean(items)
+                  if r is not None:
+                      try:
+                          r.setex(ck, CACHE_TTL, json.dumps(items))
+                      except Exception:
+                          pass
+                  return {"items": items, "source": "DynamoDB", "ms": round((time.time() - t0) * 1000, 1)}
+
+
+              def drop_cache():
+                  r = redis_client()
+                  if r is not None:
+                      try:
+                          for k in r.scan_iter("media:list:*"):
+                              r.delete(k)
+                      except Exception:
+                          pass
+
+
+              def burn(seconds):
+                  code = "import time;e=time.time()+%d\nwhile time.time()<e: pass" % seconds
+                  for _ in range(2):
+                      subprocess.Popen([sys.executable, "-c", code])
+
+
+              PAGE = """<!doctype html><html><head><meta charset=utf-8><title>MediaHub</title>
+              <meta name=viewport content="width=device-width,initial-scale=1"><style>
+              body{font:15px system-ui,sans-serif;margin:0;background:#f4f6f9;color:#1b2733}
+              header{background:#1f3a5f;color:#fff;padding:14px 22px;display:flex;justify-content:space-between;flex-wrap:wrap}
+              main{max-width:980px;margin:18px auto;padding:0 14px}.card{background:#fff;border-radius:8px;padding:16px;margin-bottom:16px;box-shadow:0 1px 3px #0002}
+              table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #e3e8ee;font-size:13px}
+              .s{padding:2px 8px;border-radius:10px;font-size:12px;color:#fff}.PENDING{background:#d98e04}.COMPLETED{background:#1b8a4b}.FAILED{background:#c0392b}
+              button{background:#1f3a5f;color:#fff;border:0;padding:8px 14px;border-radius:5px;cursor:pointer}select{padding:6px}small{color:#5a6b7b}</style></head><body>
+              <header><b>MediaHub</b><span id=srv>loading...</span></header><main>
+              <div class=card><h3 style=margin-top:0>Upload a file</h3><input type=file id=f> <button onclick=up()>Upload</button> <small id=msg></small>
+              <br><small>Supported: jpg png gif pdf txt csv md mp4 mov mp3 wav. Any other type is rejected by the processor and shown as FAILED.</small></div>
+              <div class=card><div style="display:flex;justify-content:space-between;align-items:center"><h3 style=margin:0>Dashboard</h3>
+              <span>Filter <select id=flt onchange=load()><option value="">All</option><option>PENDING</option><option>COMPLETED</option><option>FAILED</option></select>
+              <button onclick=load()>Refresh</button></span></div><small id=src></small>
+              <table><thead><tr><th>File</th><th>Status</th><th>Size</th><th>Details</th><th>Uploaded (UTC)</th><th></th></tr></thead><tbody id=rows></tbody></table></div></main>
+              <script>
+              async function load(){const s=document.getElementById('flt').value;const r=await (await fetch('/api/media?status='+s)).json();
+              document.getElementById('srv').textContent='Served by '+r.instance+' ('+r.zone+')';
+              document.getElementById('src').textContent='Data source: '+r.source+' - '+r.ms+' ms';
+              document.getElementById('rows').innerHTML=r.items.map(i=>'<tr><td>'+esc(i.file_name)+'</td><td><span class="s '+i.status+'">'+i.status+'</span>'+(i.error?'<br><small>'+esc(i.error)+'</small>':'')+'</td><td>'+(i.size||'')+'</td><td><small>'+esc(i.details||'')+'</small></td><td>'+esc(i.uploaded_at||'')+'</td><td><a href="/download/'+i.media_id+'">download</a></td></tr>').join('')}
+              function esc(x){return String(x).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+              async function up(){const f=document.getElementById('f').files[0],m=document.getElementById('msg');if(!f){m.textContent='Choose a file first';return}
+              m.textContent='Requesting upload URL...';const ct=f.type||'application/octet-stream';
+              const p=await (await fetch('/api/presign',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:f.name,content_type:ct})})).json();
+              m.textContent='Uploading directly to S3...';const r=await fetch(p.url,{method:'PUT',headers:{'Content-Type':ct},body:f});
+              m.textContent=r.ok?'Uploaded. Processing in the background - refresh in a few seconds.':'Upload failed ('+r.status+')';load()}
+              load();setInterval(load,15000)
+              </script></body></html>"""
+
+
+              class Handler(BaseHTTPRequestHandler):
+                  def send(self, code, body, ctype="application/json", extra=None):
+                      data = body.encode() if isinstance(body, str) else body
+                      self.send_response(code)
+                      self.send_header("Content-Type", ctype)
+                      self.send_header("Content-Length", str(len(data)))
+                      for k, v in (extra or {}).items():
+                          self.send_header(k, v)
+                      self.end_headers()
+                      self.wfile.write(data)
+
+                  def do_GET(self):
+                      u = urlparse(self.path)
+                      q = parse_qs(u.query)
+                      try:
+                          if u.path == "/health":
+                              return self.send(200, "ok", "text/plain")
+                          if u.path == "/":
+                              return self.send(200, PAGE, "text/html; charset=utf-8")
+                          if u.path == "/api/media":
+                              res = list_media(q.get("status", [""])[0])
+                              res.update(instance=INSTANCE, zone=ZONE)
+                              return self.send(200, json.dumps(res))
+                          if u.path == "/stress":
+                              secs = max(1, min(int(q.get("s", ["60"])[0]), 300))
+                              burn(secs)
+                              return self.send(200, json.dumps({"stress_seconds": secs, "instance": INSTANCE}))
+                          m = re.match(r"^/download/([0-9a-f-]{36})$", u.path)
+                          if m:
+                              item = TABLE.get_item(Key={"media_id": m.group(1)}).get("Item")
+                              if not item:
+                                  return self.send(404, "not found", "text/plain")
+                              url = S3.generate_presigned_url("get_object", Params={"Bucket": BUCKET, "Key": item["s3_key"]}, ExpiresIn=300)
+                              return self.send(302, "", "text/plain", {"Location": url})
+                          return self.send(404, "not found", "text/plain")
+                      except Exception as e:
+                          return self.send(500, json.dumps({"error": str(e)}))
+
+                  def do_POST(self):
+                      try:
+                          if urlparse(self.path).path != "/api/presign":
+                              return self.send(404, "not found", "text/plain")
+                          body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                          name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(body.get("filename", "file")))[:120] or "file"
+                          ctype = body.get("content_type") or "application/octet-stream"
+                          media_id = str(uuid.uuid4())
+                          key = "uploads/%s/%s" % (media_id, name)
+                          TABLE.put_item(Item={"media_id": media_id, "file_name": name, "content_type": ctype, "s3_key": key,
+                                               "status": "PENDING", "uploaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+                          url = S3.generate_presigned_url("put_object", Params={"Bucket": BUCKET, "Key": key, "ContentType": ctype}, ExpiresIn=900)
+                          drop_cache()
+                          return self.send(200, json.dumps({"media_id": media_id, "url": url}))
+                      except Exception as e:
+                          return self.send(500, json.dumps({"error": str(e)}))
+
+                  def log_message(self, fmt, *args):
+                      sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+
+              if __name__ == "__main__":
+                  ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "80"))), Handler).serve_forever()
+              PYEOF
+              cat > /etc/systemd/system/mediahub.service <<'SVCEOF'
+              [Unit]
+              Description=MediaHub web app
+              After=network-online.target
+              [Service]
+              EnvironmentFile=/etc/mediahub.env
+              ExecStart=/usr/bin/python3 /opt/mediahub/app.py
+              Restart=always
+              StandardOutput=append:/data/logs/app.log
+              StandardError=append:/data/logs/app.log
+              [Install]
+              WantedBy=multi-user.target
+              SVCEOF
+              systemctl daemon-reload
+              systemctl enable --now mediahub
+            - RedisHost: !If [UseCache, !GetAtt Redis.RedisEndpoint.Address, ""]
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Port: 80
+      Protocol: HTTP
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: MediaHub-ALB
+      Type: application
+      Scheme: internet-facing
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - { Type: forward, TargetGroupArn: !Ref TargetGroup }
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: Listener
+    Properties:
+      AutoScalingGroupName: MediaHub-ASG
+      MinSize: "2"
+      MaxSize: "4"
+      DesiredCapacity: "2"
+      VPCZoneIdentifier: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      TargetGroupARNs: [!Ref TargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      Tags:
+        - { Key: Name, Value: MediaHub-Web, PropagateAtLaunch: true }
+  CpuScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      EstimatedInstanceWarmup: 120
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification: { PredefinedMetricType: ASGAverageCPUUtilization }
+        TargetValue: !Ref CpuTarget
+
+  # ------------------------------------------------------------------ Monitoring (CloudWatch)
+  DlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: MediaHub-DLQ-has-messages
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt ProcessingDLQ.QueueName }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: MediaHub
+      DashboardBody: !Sub |
+        {"widgets":[
+          {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"ASG average CPU","region":"${AWS::Region}","stat":"Average","period":60,"metrics":[["AWS/EC2","CPUUtilization","AutoScalingGroupName","${AutoScalingGroup}"]]}},
+          {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"In-service instances","region":"${AWS::Region}","stat":"Average","period":60,"metrics":[["AWS/AutoScaling","GroupInServiceInstances","AutoScalingGroupName","${AutoScalingGroup}"]]}},
+          {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"Queue depth (main and DLQ)","region":"${AWS::Region}","stat":"Maximum","period":60,"metrics":[["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${ProcessingQueue.QueueName}"],["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${ProcessingDLQ.QueueName}"]]}},
+          {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"title":"Lambda invocations and errors","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/Lambda","Invocations","FunctionName","${ProcessorFunction}"],["AWS/Lambda","Errors","FunctionName","${ProcessorFunction}"]]}}
+        ]}
+
+Outputs:
+  AppUrl:
+    Description: Open this in a browser
+    Value: !Sub "http://${LoadBalancer.DNSName}"
+  UploadsBucketName:
+    Value: !Ref UploadsBucket
+  ProcessedBucketName:
+    Value: !Ref ProcessedBucket
+  TableName:
+    Value: !Ref MediaTable
+  QueueUrl:
+    Value: !Ref ProcessingQueue
+  DlqUrl:
+    Value: !Ref ProcessingDLQ
+  AutoScalingGroupName:
+    Value: !Ref AutoScalingGroup

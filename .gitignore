@@ -1,0 +1,23 @@
+# AWS SAM build output and local deploy settings
+.aws-sam/
+samconfig.toml
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# Never commit credentials
+.env
+*.pem
+*accessKeys*.csv
+*credentials*.csv
+.aws/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
